@@ -152,6 +152,7 @@ function updateInput(dt) {
   // fast attack, slower release: sustained sound floats, syllable flicker doesn't
   const tau = raw > level ? 0.03 : 0.14;
   level += (raw - level) * (1 - Math.exp(-dt / tau));
+  level = Number.isFinite(level) ? clamp(level, 0, 1) : 0;
 }
 
 // ---------- game state ----------
@@ -250,7 +251,7 @@ function update(dt) {
   const k = 110, c = 19;
   cat.v += (k * (target - cat.h) - c * cat.v) * dt;
   cat.h += cat.v * dt;
-  if (cat.h < 0) { cat.h = 0; cat.v = 0; }
+  if (cat.h < 0 || !Number.isFinite(cat.h) || !Number.isFinite(cat.v)) { cat.h = 0; cat.v = 0; }
 
   const airborne = cat.h > 6;
   if (!airborne && state !== 'dead') runT += dt * (state === 'playing' ? 6 + speed / 40 : 5);
@@ -510,9 +511,10 @@ function draw() {
 }
 
 // ---------- wiring ----------
-let last = performance.now();
+let last = null;
 function frame(now) {
-  const dt = Math.min(0.05, (now - last) / 1000);
+  // rAF's timestamp can be slightly *earlier* than performance.now() at load, so never allow dt < 0
+  const dt = last === null ? 0.016 : clamp((now - last) / 1000, 0, 0.05);
   last = now;
   requestAnimationFrame(frame);       // schedule first so one bad frame can't stop the loop
   update(dt); draw();
