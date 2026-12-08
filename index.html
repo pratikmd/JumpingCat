@@ -1,0 +1,559 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Jumping Cat</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; min-height: 100vh; padding: 16px;
+    display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 14px;
+    background: radial-gradient(circle at 50% 0%, #2b1f5c, #120e26 70%);
+    color: #eee; font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+  }
+  #stage {
+    position: relative; width: min(100%, 960px); aspect-ratio: 16 / 9;
+    border-radius: 16px; overflow: hidden; box-shadow: 0 12px 50px rgba(0,0,0,.55);
+    user-select: none; -webkit-user-select: none;
+  }
+  canvas { width: 100%; height: 100%; display: block; touch-action: none; }
+  #overlay {
+    position: absolute; inset: 0; display: flex; flex-direction: column;
+    align-items: center; justify-content: center; gap: 10px; padding: 24px; text-align: center;
+    background: rgba(15, 10, 40, .66); backdrop-filter: blur(3px);
+  }
+  #overlay.hidden { display: none; }
+  #overlay .big { font-size: clamp(40px, 9vw, 72px); line-height: 1; }
+  #overlay h2 { margin: 0; font-size: clamp(24px, 5vw, 40px); }
+  #overlay p { margin: 0; max-width: 520px; color: #cfc8f0; font-size: clamp(13px, 2.2vw, 17px); line-height: 1.45; }
+  #overlay .row { display: flex; flex-wrap: wrap; gap: 10px; justify-content: center; margin-top: 8px; }
+  #overlay .err { color: #ff9a9a; min-height: 1.4em; }
+  button {
+    font: inherit; font-weight: 600; cursor: pointer; color: #fff;
+    background: #3b2f78; border: 1px solid #5a4ca8; border-radius: 10px; padding: 10px 18px;
+  }
+  button:hover { background: #4a3c92; }
+  button.primary { background: #f0953a; border-color: #ffb066; color: #2a1500; }
+  button.primary:hover { background: #ffa650; }
+  #controls {
+    width: min(100%, 960px); display: flex; flex-wrap: wrap; gap: 14px 24px;
+    align-items: center; justify-content: space-between; font-size: 14px; color: #bdb5e6;
+  }
+  #controls label { display: flex; align-items: center; gap: 10px; }
+  #controls input[type=range] { width: 180px; accent-color: #f0953a; }
+  #controls button { padding: 6px 12px; font-size: 13px; }
+  #controls .tip { opacity: .8; }
+</style>
+</head>
+<body>
+
+<div id="stage">
+  <canvas id="game"></canvas>
+  <div id="overlay"></div>
+</div>
+
+<div id="controls">
+  <label>Mic sensitivity
+    <input id="sens" type="range" min="0.5" max="2" step="0.05" value="1">
+  </label>
+  <button id="recal" hidden>Recalibrate mic</button>
+  <span class="tip">Backup controls: hold <b>Space</b> / <b>↑</b> or press and hold the game.</span>
+</div>
+
+<script>
+(() => {
+'use strict';
+
+// ---------- constants ----------
+const W = 960, H = 540;
+const GROUND = 455;          // y of the ground line
+const CAT_X = 170;           // cat's horizontal position
+const MAX_H = 330;           // max float height (px above ground) at full volume
+const DB_RANGE = 30;         // dB between "room noise" and "max height" at sensitivity 1
+
+const $ = s => document.querySelector(s);
+const canvas = $('#game'), ctx = canvas.getContext('2d');
+const overlay = $('#overlay');
+const sensEl = $('#sens'), recalBtn = $('#recal');
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+const rand = (a, b) => a + Math.random() * (b - a);
+
+function fit() {
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  canvas.width = W * dpr; canvas.height = H * dpr;
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+}
+fit();
+
+// ---------- input: microphone + keyboard/pointer fallback ----------
+const mic = { ready: false, ctx: null, analyser: null, buf: null, floorDb: -55, db: -100 };
+let sens = parseFloat(localStorage.getItem('jc.sens')) || 1;
+sensEl.value = sens;
+let keyLevel = 0, pointerDown = false;
+const keysDown = new Set();
+let micLevel = 0, level = 0;          // level: smoothed 0..1 volume that drives the cat
+
+async function startMic() {
+  if (mic.ready) return;
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    throw new Error('This browser blocks microphone access here. Open the game from http://localhost or https.');
+  }
+  // Raw volume matters, so turn off the browser's "helpful" audio processing.
+  const stream = await navigator.mediaDevices.getUserMedia({
+    audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false }
+  });
+  mic.ctx = new (window.AudioContext || window.webkitAudioContext)();
+  await mic.ctx.resume();
+  const src = mic.ctx.createMediaStreamSource(stream);
+  mic.analyser = mic.ctx.createAnalyser();
+  mic.analyser.fftSize = 1024;
+  mic.analyser.smoothingTimeConstant = 0;
+  src.connect(mic.analyser);
+  mic.buf = new Float32Array(mic.analyser.fftSize);
+  mic.ready = true;
+  stream.getAudioTracks()[0].addEventListener('ended', () => {
+    mic.ready = false; recalBtn.hidden = true;
+    toMenu('The microphone was disconnected.');
+  });
+  recalBtn.hidden = false;
+}
+
+function readDb() {
+  mic.analyser.getFloatTimeDomainData(mic.buf);
+  let sum = 0;
+  for (let i = 0; i < mic.buf.length; i++) sum += mic.buf[i] * mic.buf[i];
+  return 20 * Math.log10(Math.sqrt(sum / mic.buf.length) + 1e-7);
+}
+
+function updateInput(dt) {
+  micLevel = 0;
+  if (mic.ready) {
+    mic.db = readDb();
+    micLevel = clamp((mic.db - mic.floorDb) / (DB_RANGE / sens), 0, 1);
+  }
+  const held = keysDown.size > 0 || pointerDown;
+  keyLevel = clamp(keyLevel + (held ? 1.6 : -3) * dt, 0, 1);
+  const raw = Math.max(micLevel, keyLevel);
+  // fast attack, slower release: sustained sound floats, syllable flicker doesn't
+  const tau = raw > level ? 0.03 : 0.14;
+  level += (raw - level) * (1 - Math.exp(-dt / tau));
+}
+
+// ---------- game state ----------
+let state = 'menu';            // menu | calibrating | ready | playing | dead
+let t = 0, scroll = 0, runT = 0;
+let speed = 290, distance = 0, elapsed = 0, distToNext = 0;
+let obstacles = [], particles = [];
+let countdown = 0, deadTime = 0, shoutTime = 0, calib = null, trailTimer = 0;
+let best = parseInt(localStorage.getItem('jc.best')) || 0;
+const cat = { h: 0, v: 0 };    // h: feet height above ground; v: vertical speed (up = +)
+
+const stars = Array.from({ length: 70 }, () => ({
+  x: Math.random() * W, y: Math.random() * 260, r: rand(.6, 1.8), p: Math.random() * 6.28
+}));
+
+function resetWorld() {
+  speed = 290; distance = 0; elapsed = 0; distToNext = 500;
+  obstacles = []; particles = [];
+}
+
+function setOverlay(html) { overlay.innerHTML = html; overlay.classList.remove('hidden'); }
+function hideOverlay() { overlay.classList.add('hidden'); }
+
+function toMenu(error = '') {
+  state = 'menu';
+  setOverlay(`
+    <div class="big">🐱</div>
+    <h2>Jumping Cat</h2>
+    <p>Use your voice to lift the cat over the obstacles. <b>Louder = higher.</b>
+       Hold a note and the cat floats there.</p>
+    <div class="row">
+      <button class="primary" data-action="mic">🎤 Play with microphone</button>
+      <button data-action="keys">⌨️ Play with keyboard</button>
+    </div>
+    <p class="err">${error}</p>`);
+}
+
+function startCountdown() {
+  resetWorld(); state = 'ready'; countdown = 3; hideOverlay();
+}
+
+function startCalibration() {
+  state = 'calibrating'; hideOverlay();
+  calib = { time: 0, samples: [] };
+}
+
+function finishCalibration() {
+  const s = calib.samples.sort((a, b) => a - b);
+  const p90 = s[Math.floor(s.length * 0.9)] ?? -60;
+  mic.floorDb = clamp(p90 + 5, -90, -25);   // a little headroom above the room noise
+  calib = null;
+  startCountdown();
+}
+
+function die() {
+  state = 'dead'; deadTime = 0; shoutTime = 0;
+  const score = Math.floor(distance / 12);
+  const isBest = score > best;
+  if (isBest) { best = score; localStorage.setItem('jc.best', best); }
+  for (let i = 0; i < 26; i++) {
+    const a = rand(0, Math.PI * 2), sp = rand(80, 320);
+    particles.push({ x: CAT_X, y: GROUND - cat.h - 28, vx: Math.cos(a) * sp, vy: Math.sin(a) * sp - 120,
+      life: rand(.5, 1), max: 1, size: rand(3, 6), color: Math.random() < .5 ? '#ffb066' : '#fff3c4', g: 600 });
+  }
+  setTimeout(() => {
+    if (state !== 'dead') return;
+    setOverlay(`
+      <div class="big">😿</div>
+      <h2>${isBest ? 'New best!' : 'Ouch!'}</h2>
+      <p>Score <b>${score}</b> &nbsp;·&nbsp; Best <b>${best}</b></p>
+      <div class="row"><button class="primary" data-action="again">Play again</button></div>
+      <p>${mic.ready ? 'Or shout loudly to restart!' : 'Or press Space.'}</p>`);
+  }, 700);
+}
+
+// ---------- update ----------
+function update(dt) {
+  updateInput(dt);
+  t += dt;
+
+  if (state === 'calibrating') {
+    calib.time += dt;
+    if (mic.ready) calib.samples.push(mic.db);
+    if (calib.time >= 1.5) finishCalibration();
+  } else if (state === 'ready') {
+    countdown -= dt;
+    if (countdown <= 0) { state = 'playing'; }
+  } else if (state === 'dead') {
+    deadTime += dt;
+    if (deadTime > 1.2 && mic.ready && micLevel > 0.8) shoutTime += dt; else shoutTime = 0;
+    if (shoutTime > 0.25) startCountdown();
+  }
+
+  // cat physics: a damped spring pulls the cat toward the height the volume asks for
+  const target = state === 'dead' ? 0 : Math.pow(level, 0.85) * MAX_H;
+  const k = 110, c = 19;
+  cat.v += (k * (target - cat.h) - c * cat.v) * dt;
+  cat.h += cat.v * dt;
+  if (cat.h < 0) { cat.h = 0; cat.v = 0; }
+
+  const airborne = cat.h > 6;
+  if (!airborne && state !== 'dead') runT += dt * (state === 'playing' ? 6 + speed / 40 : 5);
+
+  // world scroll
+  const scrollSpeed = state === 'playing' ? speed : (state === 'dead' ? 0 : 70);
+  scroll += scrollSpeed * dt;
+
+  if (state === 'playing') {
+    elapsed += dt;
+    speed = Math.min(540, 290 + elapsed * 5);
+    distance += speed * dt;
+
+    distToNext -= speed * dt;
+    if (distToNext <= 0) spawnObstacle();
+
+    for (const o of obstacles) o.x -= speed * dt;
+    obstacles = obstacles.filter(o => o.x + o.w > -30);
+
+    // collision (slightly forgiving hitboxes)
+    const cl = CAT_X - 20, cr = CAT_X + 24;
+    const cb = GROUND - cat.h, ct = cb - 40;
+    for (const o of obstacles) {
+      const ol = o.x + 4, or = o.x + o.w - 4, ot = GROUND - o.h + 4;
+      if (cr > ol && cl < or && cb > ot && ct < GROUND) { die(); break; }
+    }
+
+    // sparkle trail while floating
+    trailTimer -= dt;
+    if (cat.h > 25 && trailTimer <= 0) {
+      trailTimer = 0.035;
+      particles.push({ x: CAT_X - 26, y: GROUND - cat.h - 22 + rand(-8, 8), vx: -speed * 0.5, vy: rand(-15, 15),
+        life: .5, max: .5, size: rand(2, 4.5), color: '#ffe9a8', g: 0 });
+    }
+  }
+
+  for (const p of particles) { p.x += p.vx * dt; p.y += p.vy * dt; p.vy += p.g * dt; p.life -= dt; }
+  particles = particles.filter(p => p.life > 0);
+}
+
+function spawnObstacle() {
+  let o;
+  if (Math.random() < 0.25) {            // wide block: needs a sustained float
+    o = { type: 'crate', w: rand(110, 170), h: rand(55, 115) };
+  } else if (Math.random() < 0.5) {
+    o = { type: 'cactus', w: rand(34, 46), h: rand(60, 150) };
+  } else {
+    o = { type: 'crate', w: rand(40, 70), h: rand(45, 140) };
+  }
+  o.x = W + 30;
+  obstacles.push(o);
+  distToNext = o.w + speed * rand(1.1, 2.1);
+}
+
+// ---------- drawing ----------
+function drawSky() {
+  const g = ctx.createLinearGradient(0, 0, 0, GROUND);
+  g.addColorStop(0, '#171046'); g.addColorStop(.55, '#5b3589'); g.addColorStop(1, '#f2996f');
+  ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+
+  for (const s of stars) {
+    ctx.globalAlpha = .45 + .45 * Math.sin(t * 1.5 + s.p);
+    ctx.fillStyle = '#fff'; ctx.beginPath(); ctx.arc(s.x, s.y, s.r, 0, 6.28); ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+
+  // moon
+  ctx.fillStyle = '#fff6d6'; ctx.beginPath(); ctx.arc(780, 95, 42, 0, 6.28); ctx.fill();
+  ctx.fillStyle = 'rgba(210,190,150,.35)';
+  for (const [x, y, r] of [[768, 85, 9], [795, 108, 6], [775, 112, 5]]) { ctx.beginPath(); ctx.arc(x, y, r, 0, 6.28); ctx.fill(); }
+
+  // clouds
+  ctx.fillStyle = 'rgba(255,255,255,.14)';
+  for (let i = 0; i < 4; i++) {
+    const cx = ((i * 330 - scroll * 0.12) % (W + 260) + (W + 260)) % (W + 260) - 130;
+    const cy = 90 + (i % 2) * 70 + i * 12;
+    ctx.beginPath();
+    ctx.ellipse(cx, cy, 60, 18, 0, 0, 6.28); ctx.ellipse(cx + 34, cy - 12, 38, 16, 0, 0, 6.28);
+    ctx.ellipse(cx - 34, cy - 6, 34, 14, 0, 0, 6.28); ctx.fill();
+  }
+
+  // hills (parallax)
+  hills('#3d2672', 0.2, 340, 38, 170);
+  hills('#2c1b58', 0.45, 385, 28, 120);
+}
+
+function hills(color, f, base, amp, wave) {
+  ctx.fillStyle = color; ctx.beginPath(); ctx.moveTo(0, GROUND);
+  for (let x = 0; x <= W; x += 8) {
+    const p = (x + scroll * f);
+    ctx.lineTo(x, base + Math.sin(p / wave) * amp * .6 + Math.sin(p / (wave * .43) + 1.3) * amp * .4);
+  }
+  ctx.lineTo(W, GROUND); ctx.closePath(); ctx.fill();
+}
+
+function drawGround() {
+  ctx.fillStyle = '#231648'; ctx.fillRect(0, GROUND, W, H - GROUND);
+  ctx.fillStyle = '#3c2a73'; ctx.fillRect(0, GROUND, W, 6);
+  ctx.fillStyle = '#31225f';
+  const off = -(scroll % 80);
+  for (let x = off; x < W; x += 80) ctx.fillRect(x, GROUND + 28, 38, 5);
+  for (let x = off + 40; x < W; x += 80) ctx.fillRect(x, GROUND + 52, 24, 4);
+}
+
+function drawObstacle(o) {
+  const top = GROUND - o.h;
+  if (o.type === 'cactus') {
+    ctx.fillStyle = '#3fae6a'; ctx.strokeStyle = '#26804a'; ctx.lineWidth = 3;
+    const cx = o.x + o.w / 2, bw = o.w * .55;
+    ctx.beginPath(); ctx.roundRect(cx - bw / 2, top, bw, o.h, bw / 2); ctx.fill(); ctx.stroke();
+    // arms
+    const ay = top + o.h * .38;
+    ctx.beginPath(); ctx.roundRect(o.x, ay - 22, 12, 30, 6); ctx.fill(); ctx.stroke();
+    ctx.beginPath(); ctx.roundRect(o.x + 6, ay + 2, cx - bw / 2 - o.x - 2, 10, 5); ctx.fill(); ctx.stroke();
+    ctx.beginPath(); ctx.roundRect(o.x + o.w - 12, ay - 34, 12, 38, 6); ctx.fill(); ctx.stroke();
+    ctx.beginPath(); ctx.roundRect(cx + bw / 2 - 2, ay - 8, o.x + o.w - cx - bw / 2 - 4, 10, 5); ctx.fill(); ctx.stroke();
+    ctx.fillStyle = '#d9ffe6';
+    for (let y = top + 14; y < GROUND - 8; y += 22) ctx.fillRect(cx - 1, y, 3, 6);
+  } else {
+    ctx.fillStyle = '#c47d3e'; ctx.fillRect(o.x, top, o.w, o.h);
+    ctx.strokeStyle = '#7a4a1f'; ctx.lineWidth = 3;
+    ctx.strokeRect(o.x + 1.5, top + 1.5, o.w - 3, o.h - 3);
+    ctx.lineWidth = 2;
+    for (let y = top + 38; y < GROUND - 4; y += 38) { ctx.beginPath(); ctx.moveTo(o.x, y); ctx.lineTo(o.x + o.w, y); ctx.stroke(); }
+    for (let x = o.x + 38; x < o.x + o.w - 4; x += 38) { ctx.beginPath(); ctx.moveTo(x, top); ctx.lineTo(x, GROUND); ctx.stroke(); }
+    ctx.fillStyle = '#7a4a1f';
+    for (const [x, y] of [[o.x + 7, top + 7], [o.x + o.w - 7, top + 7]]) { ctx.beginPath(); ctx.arc(x, y, 2.5, 0, 6.28); ctx.fill(); }
+  }
+}
+
+function drawCat(dead) {
+  const air = cat.h > 6;
+  const bob = air ? Math.sin(t * 5) * 3 : 0;
+  const fy = GROUND - cat.h + bob;      // feet y
+  const x = CAT_X;
+
+  // soft shadow on the ground, shrinks with height
+  const sh = clamp(1 - cat.h / 380, .25, 1);
+  ctx.fillStyle = 'rgba(0,0,0,.3)';
+  ctx.beginPath(); ctx.ellipse(x, GROUND + 6, 34 * sh, 6 * sh, 0, 0, 6.28); ctx.fill();
+
+  ctx.save();
+  ctx.translate(x, fy - 28);
+  ctx.rotate(dead ? 0 : -clamp(cat.v * 0.0012, -.3, .3));
+  ctx.translate(-x, -(fy - 28));
+
+  const fur = '#f0953a', dark = '#c46d1c', light = '#ffe2bd';
+
+  // tail
+  ctx.strokeStyle = fur; ctx.lineWidth = 9; ctx.lineCap = 'round';
+  ctx.beginPath(); ctx.moveTo(x - 26, fy - 30);
+  ctx.bezierCurveTo(x - 50, fy - 30, x - 52, fy - 55 + Math.sin(t * 6) * 8, x - 38, fy - 62 + Math.sin(t * 6 + 1) * 8);
+  ctx.stroke();
+  ctx.strokeStyle = dark; ctx.lineWidth = 9;
+  ctx.beginPath(); ctx.moveTo(x - 44, fy - 58 + Math.sin(t * 6) * 6); ctx.lineTo(x - 38, fy - 62 + Math.sin(t * 6 + 1) * 8); ctx.stroke();
+
+  // legs
+  const hips = [[x - 18, 0], [x - 12, Math.PI], [x + 12, Math.PI], [x + 18, 0]]; // back x2, front x2
+  ctx.lineWidth = 8; ctx.strokeStyle = dark;
+  hips.forEach(([hx, ph], i) => {
+    let a;
+    if (dead) a = (i < 2 ? .5 : -.5) + (i % 2) * .2;
+    else if (air) a = (i < 2 ? 1.0 : -1.0) + Math.sin(t * 8 + i) * .08;   // stretched out: floating pose
+    else a = Math.sin(runT + ph) * .75;
+    const hy = fy - 18;
+    ctx.beginPath(); ctx.moveTo(hx, hy); ctx.lineTo(hx + Math.sin(a) * 18, hy + Math.cos(a) * 18); ctx.stroke();
+  });
+
+  // body
+  ctx.fillStyle = fur; ctx.beginPath(); ctx.ellipse(x - 2, fy - 28, 29, 17, 0, 0, 6.28); ctx.fill();
+  ctx.fillStyle = light; ctx.beginPath(); ctx.ellipse(x + 2, fy - 21, 20, 8, 0, 0, 6.28); ctx.fill();
+  ctx.strokeStyle = dark; ctx.lineWidth = 4;
+  for (const dx of [-16, -6, 4]) { ctx.beginPath(); ctx.moveTo(x + dx, fy - 44); ctx.lineTo(x + dx - 2, fy - 36); ctx.stroke(); }
+
+  // head
+  const hx = x + 25, hy = fy - 42;
+  ctx.fillStyle = fur;
+  ctx.beginPath(); ctx.moveTo(hx - 13, hy - 8); ctx.lineTo(hx - 9, hy - 28); ctx.lineTo(hx + 1, hy - 13); ctx.fill();
+  ctx.beginPath(); ctx.moveTo(hx + 4, hy - 13); ctx.lineTo(hx + 14, hy - 27); ctx.lineTo(hx + 16, hy - 6); ctx.fill();
+  ctx.fillStyle = '#ff9eb4';
+  ctx.beginPath(); ctx.moveTo(hx - 9, hy - 13); ctx.lineTo(hx - 8, hy - 23); ctx.lineTo(hx - 2, hy - 14); ctx.fill();
+  ctx.beginPath(); ctx.moveTo(hx + 7, hy - 14); ctx.lineTo(hx + 13, hy - 22); ctx.lineTo(hx + 13, hy - 10); ctx.fill();
+  ctx.fillStyle = fur; ctx.beginPath(); ctx.arc(hx, hy, 17, 0, 6.28); ctx.fill();
+  ctx.fillStyle = light; ctx.beginPath(); ctx.ellipse(hx + 7, hy + 6, 10, 8, 0, 0, 6.28); ctx.fill();
+
+  // eyes
+  ctx.strokeStyle = '#2a1500'; ctx.fillStyle = '#2a1500'; ctx.lineWidth = 2.2;
+  for (const ex of [hx - 3, hx + 11]) {
+    if (dead) {
+      ctx.beginPath(); ctx.moveTo(ex - 3, hy - 7); ctx.lineTo(ex + 3, hy - 1); ctx.moveTo(ex + 3, hy - 7); ctx.lineTo(ex - 3, hy - 1); ctx.stroke();
+    } else {
+      ctx.beginPath(); ctx.ellipse(ex, hy - 4, 2.8, 3.6, 0, 0, 6.28); ctx.fill();
+      ctx.fillStyle = '#fff'; ctx.beginPath(); ctx.arc(ex + 1, hy - 5.5, 1.1, 0, 6.28); ctx.fill(); ctx.fillStyle = '#2a1500';
+    }
+  }
+  // nose + mouth (opens as you get louder)
+  ctx.fillStyle = '#ff7f9c';
+  ctx.beginPath(); ctx.moveTo(hx + 15, hy + 1); ctx.lineTo(hx + 21, hy + 1); ctx.lineTo(hx + 18, hy + 5); ctx.fill();
+  const mo = dead ? 0 : level;
+  ctx.fillStyle = '#7a2230';
+  ctx.beginPath(); ctx.ellipse(hx + 14, hy + 10, 3 + mo * 4, 1.2 + mo * 5, 0, 0, 6.28); ctx.fill();
+  // whiskers
+  ctx.strokeStyle = 'rgba(255,255,255,.85)'; ctx.lineWidth = 1.3;
+  for (const dy of [-1, 4]) {
+    ctx.beginPath(); ctx.moveTo(hx + 15, hy + 4 + dy); ctx.lineTo(hx + 34, hy + dy * 2 + 1); ctx.stroke();
+  }
+  ctx.restore();
+}
+
+function drawHUD() {
+  // score
+  ctx.textAlign = 'right'; ctx.fillStyle = '#fff'; ctx.font = '700 26px system-ui, sans-serif';
+  ctx.fillText(String(Math.floor(distance / 12)), W - 24, 40);
+  ctx.font = '600 14px system-ui, sans-serif'; ctx.fillStyle = 'rgba(255,255,255,.7)';
+  ctx.fillText('BEST ' + best, W - 24, 62);
+
+  // volume meter (left): fill shows the live volume, and it lines up with the cat's reach
+  const mx = 22, my = GROUND - MAX_H, mw = 12, mh = MAX_H;
+  ctx.fillStyle = 'rgba(0,0,0,.35)'; ctx.beginPath(); ctx.roundRect(mx, my, mw, mh, 6); ctx.fill();
+  const fh = mh * level;
+  if (fh > 1) {
+    const g = ctx.createLinearGradient(0, my + mh, 0, my);
+    g.addColorStop(0, '#6be08b'); g.addColorStop(.6, '#ffd24a'); g.addColorStop(1, '#ff5d5d');
+    ctx.fillStyle = g; ctx.beginPath(); ctx.roundRect(mx, my + mh - fh, mw, fh, 6); ctx.fill();
+  }
+  ctx.textAlign = 'left'; ctx.font = '600 12px system-ui, sans-serif'; ctx.fillStyle = 'rgba(255,255,255,.75)';
+  ctx.fillText(mic.ready ? '🎤 mic' : '⌨ keys', mx - 4, my - 10);
+}
+
+function banner(text, sub) {
+  ctx.textAlign = 'center';
+  ctx.fillStyle = '#fff'; ctx.font = '800 46px system-ui, sans-serif';
+  ctx.fillText(text, W / 2, 190);
+  if (sub) { ctx.font = '500 20px system-ui, sans-serif'; ctx.fillStyle = 'rgba(255,255,255,.85)'; ctx.fillText(sub, W / 2, 226); }
+}
+
+function draw() {
+  drawSky();
+  drawGround();
+  for (const o of obstacles) drawObstacle(o);
+  for (const p of particles) {
+    ctx.globalAlpha = clamp(p.life / p.max, 0, 1); ctx.fillStyle = p.color;
+    ctx.beginPath(); ctx.arc(p.x, p.y, p.size, 0, 6.28); ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+  drawCat(state === 'dead');
+  drawHUD();
+
+  if (state === 'calibrating') {
+    banner('Shhh… listening to your room', 'Stay quiet for a moment');
+    const p = clamp(calib.time / 1.5, 0, 1);
+    ctx.fillStyle = 'rgba(0,0,0,.35)'; ctx.beginPath(); ctx.roundRect(W / 2 - 120, 250, 240, 10, 5); ctx.fill();
+    ctx.fillStyle = '#f0953a'; ctx.beginPath(); ctx.roundRect(W / 2 - 120, 250, 240 * p, 10, 5); ctx.fill();
+  } else if (state === 'ready') {
+    banner(String(Math.ceil(countdown)), mic.ready ? 'Make some noise to lift the cat!' : 'Hold Space to lift the cat!');
+  }
+}
+
+// ---------- wiring ----------
+let last = performance.now();
+function frame(now) {
+  const dt = Math.min(0.05, (now - last) / 1000);
+  last = now;
+  update(dt); draw();
+  requestAnimationFrame(frame);
+}
+
+overlay.addEventListener('click', async e => {
+  const action = e.target.closest('button')?.dataset.action;
+  if (!action) return;
+  if (action === 'keys') { startCountdown(); }
+  else if (action === 'again') { startCountdown(); }
+  else if (action === 'mic') {
+    try {
+      await startMic();
+      startCalibration();
+    } catch (err) {
+      const msg = err.name === 'NotAllowedError' ? 'Microphone access was blocked. Allow it in your browser\'s address bar, then try again.'
+        : err.name === 'NotFoundError' ? 'No microphone was found.'
+        : (err.message || 'Could not start the microphone.');
+      toMenu(msg);
+    }
+  }
+});
+
+recalBtn.addEventListener('click', () => { recalBtn.blur(); if (mic.ready) startCalibration(); });
+
+sensEl.addEventListener('input', () => { sens = parseFloat(sensEl.value); localStorage.setItem('jc.sens', sens); });
+sensEl.addEventListener('pointerup', () => sensEl.blur());
+
+const JUMP_KEYS = new Set(['Space', 'ArrowUp', 'KeyW']);
+window.addEventListener('keydown', e => {
+  if (!JUMP_KEYS.has(e.code)) {
+    if (e.code === 'Enter' && state === 'dead' && deadTime > 0.5) startCountdown();
+    return;
+  }
+  if (e.target === sensEl) sensEl.blur();
+  e.preventDefault();
+  if (state === 'dead' && deadTime > 0.8 && e.code === 'Space') { startCountdown(); return; }
+  keysDown.add(e.code);
+});
+window.addEventListener('keyup', e => keysDown.delete(e.code));
+window.addEventListener('blur', () => { keysDown.clear(); pointerDown = false; });
+canvas.addEventListener('pointerdown', () => { pointerDown = true; });
+window.addEventListener('pointerup', () => { pointerDown = false; });
+window.addEventListener('pointercancel', () => { pointerDown = false; });
+
+// Resume audio if the browser suspended it (e.g. after a tab switch).
+document.addEventListener('visibilitychange', () => { if (!document.hidden && mic.ctx) mic.ctx.resume(); });
+
+// Debug/test hook
+window.__cat = { get state() { return state; }, cat, get level() { return level; }, get obstacles() { return obstacles; } };
+
+toMenu();
+requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
