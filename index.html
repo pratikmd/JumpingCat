@@ -21,8 +21,10 @@
   canvas { width: 100%; height: 100%; display: block; touch-action: none; }
   #overlay {
     position: absolute; inset: 0; display: flex; flex-direction: column;
-    align-items: center; justify-content: center; gap: 10px; padding: 24px; text-align: center;
-    background: rgba(15, 10, 40, .66); backdrop-filter: blur(3px);
+    align-items: center; justify-content: flex-start; gap: 10px; padding: 4% 24px 24px; text-align: center;
+    /* dark at the top for readable text, clear at the bottom so the cat stays visible */
+    background: linear-gradient(rgba(15, 10, 40, .85), rgba(15, 10, 40, .55) 55%, rgba(15, 10, 40, 0) 75%);
+    text-shadow: 0 1px 6px rgba(0, 0, 0, .6);
   }
   #overlay.hidden { display: none; }
   #overlay .big { font-size: clamp(40px, 9vw, 72px); line-height: 1; }
@@ -86,6 +88,17 @@ function fit() {
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 }
 fit();
+
+// Older browsers (e.g. Safari < 16) lack roundRect; without it drawing throws and the game freezes.
+if (!ctx.roundRect) {
+  CanvasRenderingContext2D.prototype.roundRect = function (x, y, w, h, r) {
+    r = Math.min(typeof r === 'number' ? r : 0, w / 2, h / 2);
+    this.moveTo(x + r, y);
+    this.arcTo(x + w, y, x + w, y + h, r); this.arcTo(x + w, y + h, x, y + h, r);
+    this.arcTo(x, y + h, x, y, r); this.arcTo(x, y, x + w, y, r);
+    this.closePath();
+  };
+}
 
 // ---------- input: microphone + keyboard/pointer fallback ----------
 const mic = { ready: false, ctx: null, analyser: null, buf: null, floorDb: -55, db: -100 };
@@ -501,8 +514,8 @@ let last = performance.now();
 function frame(now) {
   const dt = Math.min(0.05, (now - last) / 1000);
   last = now;
+  requestAnimationFrame(frame);       // schedule first so one bad frame can't stop the loop
   update(dt); draw();
-  requestAnimationFrame(frame);
 }
 
 overlay.addEventListener('click', async e => {
@@ -511,6 +524,8 @@ overlay.addEventListener('click', async e => {
   if (action === 'keys') { startCountdown(); }
   else if (action === 'again') { startCountdown(); }
   else if (action === 'mic') {
+    const errEl = overlay.querySelector('.err');
+    if (errEl) errEl.textContent = 'Waiting for microphone permission… click “Allow” in your browser’s prompt.';
     try {
       await startMic();
       startCalibration();
