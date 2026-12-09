@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Jumping Cat</title>
+<title>Jumping Cat – a game for Satya</title>
 <style>
   :root { color-scheme: dark; }
   * { box-sizing: border-box; }
@@ -180,9 +180,9 @@ function toMenu(error = '') {
   state = 'menu';
   setOverlay(`
     <div class="big">🐱</div>
-    <h2>Jumping Cat</h2>
-    <p>Use your voice to lift the cat over the obstacles. <b>Louder = higher.</b>
-       Hold a note and the cat floats there.</p>
+    <h2>Jumping Cat<br><small style="font-size:.55em;font-weight:600;color:#ffb066">a game for Satya</small></h2>
+    <p><b>Meow</b> to lift the cat over the obstacles. <b>Louder meow = higher.</b>
+       Hold a long meow and the cat floats there.</p>
     <div class="row">
       <button class="primary" data-action="mic">🎤 Play with microphone</button>
       <button data-action="keys">⌨️ Play with keyboard</button>
@@ -224,7 +224,7 @@ function die() {
       <h2>${isBest ? 'New best!' : 'Ouch!'}</h2>
       <p>Score <b>${score}</b> &nbsp;·&nbsp; Best <b>${best}</b></p>
       <div class="row"><button class="primary" data-action="again">Play again</button></div>
-      <p>${mic.ready ? 'Or shout loudly to restart!' : 'Or press Space.'}</p>`);
+      <p>${mic.ready ? 'Or meow loudly to restart!' : 'Or press Space.'}</p>`);
   }, 700);
 }
 
@@ -506,7 +506,7 @@ function draw() {
     ctx.fillStyle = 'rgba(0,0,0,.35)'; ctx.beginPath(); ctx.roundRect(W / 2 - 120, 250, 240, 10, 5); ctx.fill();
     ctx.fillStyle = '#f0953a'; ctx.beginPath(); ctx.roundRect(W / 2 - 120, 250, 240 * p, 10, 5); ctx.fill();
   } else if (state === 'ready') {
-    banner(String(Math.ceil(countdown)), mic.ready ? 'Make some noise to lift the cat!' : 'Hold Space to lift the cat!');
+    banner(String(Math.ceil(countdown)), mic.ready ? 'Meow to lift the cat!' : 'Hold Space to lift the cat!');
   }
 }
 
